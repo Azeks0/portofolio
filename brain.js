@@ -1,45 +1,47 @@
-import * as THREE from 'https://unpkg.com/three@0.160.0/build/three.module.js';
+import { AsciiSurface, REDUCED_MOTION, fontsReady, whenVisible } from './ascii.js';
 
 /* ============================================================
-   Config
+   ASCII neural brain — the same brain-shaped graph as before
+   (Fibonacci-sphere nodes mapped onto a two-lobed surface, K-NN
+   edges, ambient shimmer, random surges and signals walking the
+   graph), but projected into a character grid instead of WebGL.
+   Depth picks the glyph and colour: far = '.', near = 'o'/'O',
+   synapses use slope characters - | / \, signals are '@'.
    ============================================================ */
-const NODE_COUNT = 560;
+
+const NODE_COUNT = 420;
 const K_NEAREST = 3;
-const MAX_EDGE_DIST = 0.34;
-const BASE_ROTATE_SPEED = 0.11;   // rad/sec
-const JITTER_AMPLITUDE = 0.026;   // fraction of scene units
+const MAX_EDGE_DIST = 0.38;
+const BASE_ROTATE_SPEED = 0.11;
+const JITTER_AMPLITUDE = 0.026;
 const JITTER_SPEED = 0.85;
-const POINTER_INFLUENCE = 0.35;   // how much the cursor nudges rotation
-const REDUCED_MOTION = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+const POINTER_INFLUENCE = 0.35;
 
-/* "aliveness" — edge signal activity */
-const AMBIENT_BASE = 0.28;        // resting glow, all edges
-const AMBIENT_AMPLITUDE = 0.22;   // slow per-edge shimmer on top of the base
+const AMBIENT_BASE = 0.28;
+const AMBIENT_AMPLITUDE = 0.22;
 const AMBIENT_SPEED = 0.75;
-const SURGE_MIN_INTERVAL = 0.02;  // seconds between surge bursts
-const SURGE_MAX_INTERVAL = 0.1;
-const SURGE_BURST_MIN = 4;        // how many edges fire per burst
-const SURGE_BURST_MAX = 12;
-const SURGE_DECAY_SPEED = 3.6;    // higher = faster flash decay
-const SURGE_PEAK = 1.8;           // brightness multiplier at the instant of firing
+const SURGE_MIN_INTERVAL = 0.03;
+const SURGE_MAX_INTERVAL = 0.12;
+const SURGE_BURST_MIN = 3;
+const SURGE_BURST_MAX = 9;
+const SURGE_DECAY_SPEED = 3.6;
+const SURGE_PEAK = 1.6;
 
-/* traveling signal particles — the "vibrant" main event */
-const SIGNAL_COUNT = 24;
-const SIGNAL_PATH_MIN = 3;        // nodes per journey
+const SIGNAL_COUNT = 18;
+const SIGNAL_PATH_MIN = 3;
 const SIGNAL_PATH_MAX = 7;
-const SIGNAL_SEGMENT_TIME_MIN = 0.1; // seconds to cross one edge
-const SIGNAL_SEGMENT_TIME_MAX = 0.19;
-const SIGNAL_RESPAWN_MIN = 0.02;  // pause before a slot starts a new journey
-const SIGNAL_RESPAWN_MAX = 0.18;
-const SIGNAL_EDGE_PEAK = 4.5;     // much hotter than a random ambient surge
+const SIGNAL_SEGMENT_TIME_MIN = 0.12;
+const SIGNAL_SEGMENT_TIME_MAX = 0.22;
+const SIGNAL_RESPAWN_MIN = 0.02;
+const SIGNAL_RESPAWN_MAX = 0.2;
+const SIGNAL_EDGE_PEAK = 4.5;
 const SIGNAL_NODE_PEAK = 3.8;
 const SIGNAL_NODE_DECAY_SPEED = 7;
 
-/* ============================================================
-   Cheap deterministic 3D "noise" — a few offset sine waves.
-   Not a real simplex implementation, but gives organic,
-   non-repeating-looking motion without extra dependencies.
-   ============================================================ */
+const CAMERA_Z = 6.2;
+const FOV = (42 * Math.PI) / 180;
+
+/* ---------- geometry (same maths as the WebGL version) ---------- */
 function pseudoNoise3(x, y, z, seed = 0) {
   return (
     Math.sin(x * 1.7 + seed) * Math.cos(y * 2.3 - seed) +
@@ -48,49 +50,23 @@ function pseudoNoise3(x, y, z, seed = 0) {
   ) / 3;
 }
 
-/* ============================================================
-   Brain surface function.
-   theta = polar angle (0..PI, top to bottom)
-   phi   = azimuth (0..2PI, around the vertical axis)
-   Returns a THREE.Vector3 on a brain-like surface:
-   two lobes, a longitudinal fissure, a flattened base,
-   and gyri-like wrinkle noise.
-   ============================================================ */
 function brainPoint(theta, phi) {
-  let x = Math.sin(theta) * Math.cos(phi);
-  let y = Math.cos(theta);
-  let z = Math.sin(theta) * Math.sin(phi);
-
-  // base proportions: wider front-to-back than side-to-side
+  const x = Math.sin(theta) * Math.cos(phi);
+  const y = Math.cos(theta);
+  const z = Math.sin(theta) * Math.sin(phi);
   const sx = 1.0, sy = 0.84, sz = 1.22;
-
-  // longitudinal fissure — groove along the midline, strongest at the top
   const fissure = Math.exp(-Math.pow(x * 4.4, 2)) * Math.max(0, y) * 0.17;
-
-  // flatten the underside (brainstem region)
   const bottomFlatten = y < -0.5 ? (y + 0.5) * 0.4 : 0;
-
-  // slight taper at the very front/back
   const taper = 1 - Math.max(0, Math.abs(z) - 0.82) * 0.55;
-
-  // organic surface wrinkling (gyri / sulci impression)
-  const n = pseudoNoise3(x * 3.1, y * 3.1, z * 3.1, 0);
-  const wrinkle = 1 + n * 0.055;
-
+  const wrinkle = 1 + pseudoNoise3(x * 3.1, y * 3.1, z * 3.1, 0) * 0.055;
   const r = wrinkle * taper;
-
   let px = x * sx * r;
-  let py = y * sy * r - fissure - bottomFlatten;
-  let pz = z * sz * r;
-
-  // push the two hemispheres apart slightly along the fissure
+  const py = y * sy * r - fissure - bottomFlatten;
+  const pz = z * sz * r;
   px += Math.sign(x || 1) * fissure * 0.55;
-
-  return new THREE.Vector3(px, py, pz);
+  return [px, py, pz];
 }
 
-/* Evenly distribute points with a Fibonacci sphere, then map
-   each onto the brain surface function above. */
 function generateBrainPoints(n) {
   const pts = [];
   const golden = Math.PI * (3 - Math.sqrt(5));
@@ -100,455 +76,268 @@ function generateBrainPoints(n) {
     const t = golden * i;
     const x = Math.cos(t) * radiusAtY;
     const z = Math.sin(t) * radiusAtY;
-    const polar = Math.acos(Math.max(-1, Math.min(1, y)));
-    const azimuth = Math.atan2(z, x);
-    pts.push(brainPoint(polar, azimuth));
+    pts.push(brainPoint(Math.acos(Math.max(-1, Math.min(1, y))), Math.atan2(z, x)));
   }
   return pts;
 }
 
-/* Build a sparse graph: connect each node to its K nearest
-   neighbors within a max distance, deduped. */
+function dist(a, b) {
+  return Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+}
+
 function buildEdges(points, k, maxDist) {
-  const edgeSet = new Set();
+  const seen = new Set();
   const edges = [];
   for (let i = 0; i < points.length; i++) {
-    const dists = [];
+    const d = [];
     for (let j = 0; j < points.length; j++) {
       if (i === j) continue;
-      const d = points[i].distanceTo(points[j]);
-      if (d < maxDist) dists.push([d, j]);
+      const dd = dist(points[i], points[j]);
+      if (dd < maxDist) d.push([dd, j]);
     }
-    dists.sort((a, b) => a[0] - b[0]);
-    for (let m = 0; m < Math.min(k, dists.length); m++) {
-      const j = dists[m][1];
+    d.sort((a, b) => a[0] - b[0]);
+    for (let m = 0; m < Math.min(k, d.length); m++) {
+      const j = d[m][1];
       const key = i < j ? `${i}_${j}` : `${j}_${i}`;
-      if (!edgeSet.has(key)) {
-        edgeSet.add(key);
-        edges.push([i, j]);
-      }
+      if (!seen.has(key)) { seen.add(key); edges.push([i, j]); }
     }
   }
   return edges;
 }
 
-/* Soft radial glow sprite for the node points, generated at
-   runtime on a canvas — avoids shipping an image asset. */
-function makeGlowTexture() {
-  const size = 128;
-  const canvas = document.createElement('canvas');
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext('2d');
-  const gradient = ctx.createRadialGradient(
-    size / 2, size / 2, 0,
-    size / 2, size / 2, size / 2
-  );
-  gradient.addColorStop(0, 'rgba(255,255,255,1)');
-  gradient.addColorStop(0.35, 'rgba(160,200,255,0.7)');
-  gradient.addColorStop(1, 'rgba(80,130,255,0)');
-  ctx.fillStyle = gradient;
-  ctx.fillRect(0, 0, size, size);
-  const tex = new THREE.CanvasTexture(canvas);
-  return tex;
-}
-
-/* ============================================================
-   Scene setup
-   ============================================================ */
+/* ---------- state ---------- */
 const canvas = document.getElementById('brain-canvas');
-const scene = new THREE.Scene();
+const hero = document.querySelector('.hero');
 
-const camera = new THREE.PerspectiveCamera(
-  42,
-  window.innerWidth / window.innerHeight,
-  0.1,
-  100
-);
-camera.position.set(0, 0, 6.2);
+if (canvas && hero) {
+  const surface = new AsciiSurface(canvas, { fontSize: 12, lineHeight: 1.25 });
 
-const renderer = new THREE.WebGLRenderer({
-  canvas,
-  antialias: true,
-  alpha: true,
-});
-renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-renderer.setSize(window.innerWidth, window.innerHeight);
+  const base = generateBrainPoints(NODE_COUNT);
+  const edges = buildEdges(base, K_NEAREST, MAX_EDGE_DIST);
+  const cur = base.map((p) => p.slice());
+  const phases = Array.from({ length: NODE_COUNT }, () => Math.random() * Math.PI * 2);
+  const nodeGlow = new Float32Array(NODE_COUNT);
+  const edgePulse = new Float32Array(edges.length);
+  const edgePhase = Array.from({ length: edges.length }, () => Math.random() * Math.PI * 2);
 
-const group = new THREE.Group();
-scene.add(group);
+  const adjacency = Array.from({ length: NODE_COUNT }, () => []);
+  const edgeIndex = new Map();
+  edges.forEach(([a, b], e) => {
+    adjacency[a].push(b);
+    adjacency[b].push(a);
+    edgeIndex.set(a < b ? `${a}_${b}` : `${b}_${a}`, e);
+  });
 
-/* geometry data */
-const basePoints = generateBrainPoints(NODE_COUNT);
-const edges = buildEdges(basePoints, K_NEAREST, MAX_EDGE_DIST);
+  /* projected positions, reused each frame */
+  const sx = new Float32Array(NODE_COUNT);
+  const sy = new Float32Array(NODE_COUNT);
+  const sd = new Float32Array(NODE_COUNT); // nearness 0..1
 
-const basePositions = new Float32Array(NODE_COUNT * 3);
-basePoints.forEach((p, i) => {
-  basePositions[i * 3] = p.x;
-  basePositions[i * 3 + 1] = p.y;
-  basePositions[i * 3 + 2] = p.z;
-});
+  let scale = 2.1;
+  let rotY = 0, rotX = -0.15;
+  let autoRot = 0;
+  let pointerX = 0, pointerY = 0;
+  let nextSurgeAt = 0;
 
-const currentPositions = new Float32Array(basePositions);
-const nodePhases = new Float32Array(NODE_COUNT).map(() => Math.random() * Math.PI * 2);
+  window.addEventListener('pointermove', (e) => {
+    pointerX = (e.clientX / window.innerWidth) * 2 - 1;
+    pointerY = (e.clientY / window.innerHeight) * 2 - 1;
+  });
 
-/* points (nodes) */
-const pointsGeometry = new THREE.BufferGeometry();
-pointsGeometry.setAttribute('position', new THREE.BufferAttribute(currentPositions, 3));
-
-const NODE_BASE_COLOR = new THREE.Color('#7db2ff');
-const NODE_HOT_COLOR = new THREE.Color('#e8faff');
-const nodeColorArray = new Float32Array(NODE_COUNT * 3);
-for (let i = 0; i < NODE_COUNT; i++) {
-  nodeColorArray[i * 3] = NODE_BASE_COLOR.r;
-  nodeColorArray[i * 3 + 1] = NODE_BASE_COLOR.g;
-  nodeColorArray[i * 3 + 2] = NODE_BASE_COLOR.b;
-}
-pointsGeometry.setAttribute('color', new THREE.BufferAttribute(nodeColorArray, 3));
-const nodeGlow = new Float32Array(NODE_COUNT); // decaying charge, driven by signals passing through
-
-const pointsMaterial = new THREE.PointsMaterial({
-  size: 0.052,
-  map: makeGlowTexture(),
-  transparent: true,
-  depthWrite: false,
-  blending: THREE.AdditiveBlending,
-  vertexColors: true,
-});
-
-const pointCloud = new THREE.Points(pointsGeometry, pointsMaterial);
-group.add(pointCloud);
-
-/* lines (edges / synapses) */
-const lineArray = new Float32Array(edges.length * 6);
-const lineGeometry = new THREE.BufferGeometry();
-lineGeometry.setAttribute('position', new THREE.BufferAttribute(lineArray, 3));
-
-/* per-edge color buffer — lets each synapse glow independently */
-const lineColorArray = new Float32Array(edges.length * 6);
-lineGeometry.setAttribute('color', new THREE.BufferAttribute(lineColorArray, 3));
-
-const lineMaterial = new THREE.LineBasicMaterial({
-  color: new THREE.Color('#ffffff'),
-  vertexColors: true,
-  transparent: true,
-  opacity: 0.4,
-  blending: THREE.AdditiveBlending,
-  depthWrite: false,
-});
-
-const lineSegments = new THREE.LineSegments(lineGeometry, lineMaterial);
-group.add(lineSegments);
-
-/* per-edge "aliveness" state */
-const EDGE_BASE_COLOR = new THREE.Color('#3d76ff');
-const EDGE_HOT_COLOR = new THREE.Color('#bfe9ff');
-const edgePulse = new Float32Array(edges.length);          // decaying surge charge
-const edgeAmbientPhase = new Float32Array(edges.length).map(() => Math.random() * Math.PI * 2);
-let nextSurgeAt = 0;
-const _tmpColor = new THREE.Color();
-
-function triggerRandomSurges(t) {
-  if (t < nextSurgeAt) return;
-  const burstCount = SURGE_BURST_MIN + Math.floor(Math.random() * (SURGE_BURST_MAX - SURGE_BURST_MIN + 1));
-  for (let i = 0; i < burstCount; i++) {
-    const e = Math.floor(Math.random() * edges.length);
-    edgePulse[e] = SURGE_PEAK;
-  }
-  nextSurgeAt = t + SURGE_MIN_INTERVAL + Math.random() * (SURGE_MAX_INTERVAL - SURGE_MIN_INTERVAL);
-}
-
-function updateEdgeColors(t, dt) {
-  const colorArr = lineGeometry.attributes.color.array;
-  for (let e = 0; e < edges.length; e++) {
-    // decay any active surge charge
-    if (edgePulse[e] > 0.001) {
-      edgePulse[e] *= Math.exp(-dt * SURGE_DECAY_SPEED);
-    } else {
-      edgePulse[e] = 0;
+  function randomWalk() {
+    const len = SIGNAL_PATH_MIN + Math.floor(Math.random() * (SIGNAL_PATH_MAX - SIGNAL_PATH_MIN + 1));
+    let start = Math.floor(Math.random() * NODE_COUNT);
+    for (let t = 0; t < 20 && adjacency[start].length === 0; t++) start = Math.floor(Math.random() * NODE_COUNT);
+    if (!adjacency[start].length) return null;
+    const path = [start];
+    let prev = -1, curN = start;
+    for (let i = 1; i < len; i++) {
+      const nb = adjacency[curN];
+      const cand = nb.filter((n) => n !== prev);
+      const pool = cand.length ? cand : nb;
+      const next = pool[Math.floor(Math.random() * pool.length)];
+      path.push(next);
+      prev = curN;
+      curN = next;
     }
-
-    const ambient = 0.5 + 0.5 * Math.sin(t * AMBIENT_SPEED + edgeAmbientPhase[e]);
-    const intensity = AMBIENT_BASE + AMBIENT_AMPLITUDE * ambient + edgePulse[e];
-
-    _tmpColor.copy(EDGE_BASE_COLOR).lerp(EDGE_HOT_COLOR, Math.min(intensity, 1));
-    const overdrive = Math.max(0, intensity - 1) * 0.9; // extra flash punch on hard surges
-    _tmpColor.multiplyScalar(0.65 + intensity * 0.7 + overdrive);
-
-    const o = e * 6;
-    colorArr[o] = _tmpColor.r;
-    colorArr[o + 1] = _tmpColor.g;
-    colorArr[o + 2] = _tmpColor.b;
-    colorArr[o + 3] = _tmpColor.r;
-    colorArr[o + 4] = _tmpColor.g;
-    colorArr[o + 5] = _tmpColor.b;
+    return path.length >= 2 ? path : null;
   }
-  lineGeometry.attributes.color.needsUpdate = true;
-}
 
-function updateNodeColors(dt) {
-  const colorArr = pointsGeometry.attributes.color.array;
-  for (let i = 0; i < NODE_COUNT; i++) {
-    if (nodeGlow[i] > 0.001) {
-      nodeGlow[i] *= Math.exp(-dt * SIGNAL_NODE_DECAY_SPEED);
-    } else {
-      nodeGlow[i] = 0;
-      continue; // already at rest color, no write needed
+  const signals = Array.from({ length: SIGNAL_COUNT }, () => ({
+    active: false,
+    respawnAt: Math.random() * SIGNAL_RESPAWN_MAX,
+    path: null, seg: 0, segStart: 0, segDur: 0.15,
+  }));
+
+  function updateSignal(s, t) {
+    if (!s.active) {
+      if (t >= s.respawnAt) {
+        const w = randomWalk();
+        if (!w) { s.respawnAt = t + 0.2; return null; }
+        Object.assign(s, {
+          path: w, seg: 0, segStart: t, active: true,
+          segDur: SIGNAL_SEGMENT_TIME_MIN + Math.random() * (SIGNAL_SEGMENT_TIME_MAX - SIGNAL_SEGMENT_TIME_MIN),
+        });
+      } else return null;
     }
-    _tmpColor.copy(NODE_BASE_COLOR).lerp(NODE_HOT_COLOR, Math.min(nodeGlow[i], 1));
-    _tmpColor.multiplyScalar(1 + Math.max(0, nodeGlow[i] - 1) * 0.8);
-    colorArr[i * 3] = _tmpColor.r;
-    colorArr[i * 3 + 1] = _tmpColor.g;
-    colorArr[i * 3 + 2] = _tmpColor.b;
-  }
-  pointsGeometry.attributes.color.needsUpdate = true;
-}
-
-/* ============================================================
-   Traveling signals — particles that walk a real path through
-   the graph, brightening each edge and node as they pass.
-   ============================================================ */
-const adjacency = Array.from({ length: NODE_COUNT }, () => []);
-edges.forEach(([a, b]) => {
-  adjacency[a].push(b);
-  adjacency[b].push(a);
-});
-
-const edgeIndexMap = new Map();
-edges.forEach(([a, b], e) => {
-  const key = a < b ? `${a}_${b}` : `${b}_${a}`;
-  edgeIndexMap.set(key, e);
-});
-
-function buildRandomWalk(minLen, maxLen) {
-  const targetLen = minLen + Math.floor(Math.random() * (maxLen - minLen + 1));
-  let start = Math.floor(Math.random() * NODE_COUNT);
-  let tries = 0;
-  while (adjacency[start].length === 0 && tries < 20) {
-    start = Math.floor(Math.random() * NODE_COUNT);
-    tries++;
-  }
-  if (adjacency[start].length === 0) return null;
-
-  const path = [start];
-  let prev = -1;
-  let current = start;
-  for (let i = 1; i < targetLen; i++) {
-    const neighbors = adjacency[current];
-    if (neighbors.length === 0) break;
-    // prefer not to immediately backtrack when there's another option
-    const candidates = neighbors.filter((n) => n !== prev);
-    const pool = candidates.length > 0 ? candidates : neighbors;
-    const next = pool[Math.floor(Math.random() * pool.length)];
-    path.push(next);
-    prev = current;
-    current = next;
-  }
-  return path.length >= 2 ? path : null;
-}
-
-class Signal {
-  constructor() {
-    this.active = false;
-    this.respawnAt = Math.random() * SIGNAL_RESPAWN_MAX;
-    this.path = null;
-    this.segIndex = 0;
-    this.segStart = 0;
-    this.segDuration = SIGNAL_SEGMENT_TIME_MIN;
-  }
-
-  trySpawn(t) {
-    const walk = buildRandomWalk(SIGNAL_PATH_MIN, SIGNAL_PATH_MAX);
-    if (!walk) {
-      this.respawnAt = t + 0.2; // graph hiccup, try again shortly
-      return;
-    }
-    this.path = walk;
-    this.segIndex = 0;
-    this.segStart = t;
-    this.segDuration = SIGNAL_SEGMENT_TIME_MIN + Math.random() * (SIGNAL_SEGMENT_TIME_MAX - SIGNAL_SEGMENT_TIME_MIN);
-    this.active = true;
-  }
-
-  update(t, outPosition) {
-    if (!this.active) {
-      if (t >= this.respawnAt) this.trySpawn(t);
-      return 0; // envelope 0 = fully hidden
-    }
-
-    let segT = (t - this.segStart) / this.segDuration;
-    if (segT >= 1) {
-      this.segIndex++;
-      if (this.segIndex >= this.path.length - 1) {
-        this.active = false;
-        this.respawnAt = t + SIGNAL_RESPAWN_MIN + Math.random() * (SIGNAL_RESPAWN_MAX - SIGNAL_RESPAWN_MIN);
-        return 0;
+    let u = (t - s.segStart) / s.segDur;
+    if (u >= 1) {
+      s.seg++;
+      if (s.seg >= s.path.length - 1) {
+        s.active = false;
+        s.respawnAt = t + SIGNAL_RESPAWN_MIN + Math.random() * (SIGNAL_RESPAWN_MAX - SIGNAL_RESPAWN_MIN);
+        return null;
       }
-      this.segStart = t;
-      segT = 0;
+      s.segStart = t;
+      u = 0;
     }
-
-    const a = this.path[this.segIndex];
-    const b = this.path[this.segIndex + 1];
-
-    // charge the edge and both endpoint nodes as the signal crosses
-    const key = a < b ? `${a}_${b}` : `${b}_${a}`;
-    const eIdx = edgeIndexMap.get(key);
-    const crossingPulse = Math.sin(Math.min(segT, 1) * Math.PI); // 0 -> 1 -> 0 across the segment
-    if (eIdx !== undefined) {
-      edgePulse[eIdx] = Math.max(edgePulse[eIdx], crossingPulse * SIGNAL_EDGE_PEAK);
-    }
-    nodeGlow[a] = Math.max(nodeGlow[a], (1 - segT) * SIGNAL_NODE_PEAK);
-    nodeGlow[b] = Math.max(nodeGlow[b], segT * SIGNAL_NODE_PEAK);
-
-    // interpolate the particle's world position between the two (jittering) nodes
-    outPosition.set(
-      currentPositions[a * 3] + (currentPositions[b * 3] - currentPositions[a * 3]) * segT,
-      currentPositions[a * 3 + 1] + (currentPositions[b * 3 + 1] - currentPositions[a * 3 + 1]) * segT,
-      currentPositions[a * 3 + 2] + (currentPositions[b * 3 + 2] - currentPositions[a * 3 + 2]) * segT
-    );
-
-    // fade in/out over the whole journey so it never pops
-    const globalProgress = (this.segIndex + segT) / (this.path.length - 1);
-    const fade = Math.min(1, globalProgress / 0.15, (1 - globalProgress) / 0.15);
-    return Math.max(0.15, fade) * (0.55 + crossingPulse * 0.45);
+    const a = s.path[s.seg], b = s.path[s.seg + 1];
+    const e = edgeIndex.get(a < b ? `${a}_${b}` : `${b}_${a}`);
+    const crossing = Math.sin(Math.min(u, 1) * Math.PI);
+    if (e !== undefined) edgePulse[e] = Math.max(edgePulse[e], crossing * SIGNAL_EDGE_PEAK);
+    nodeGlow[a] = Math.max(nodeGlow[a], (1 - u) * SIGNAL_NODE_PEAK);
+    nodeGlow[b] = Math.max(nodeGlow[b], u * SIGNAL_NODE_PEAK);
+    return [a, b, u];
   }
-}
 
-const signals = Array.from({ length: SIGNAL_COUNT }, () => new Signal());
-
-const SIGNAL_HOT_COLOR = new THREE.Color('#eafcff');
-const signalPositions = new Float32Array(SIGNAL_COUNT * 3);
-const signalColors = new Float32Array(SIGNAL_COUNT * 3);
-const signalGeometry = new THREE.BufferGeometry();
-signalGeometry.setAttribute('position', new THREE.BufferAttribute(signalPositions, 3));
-signalGeometry.setAttribute('color', new THREE.BufferAttribute(signalColors, 3));
-
-const signalMaterial = new THREE.PointsMaterial({
-  size: 0.13,
-  map: makeGlowTexture(),
-  transparent: true,
-  depthWrite: false,
-  blending: THREE.AdditiveBlending,
-  vertexColors: true,
-});
-
-const signalPoints = new THREE.Points(signalGeometry, signalMaterial);
-group.add(signalPoints);
-
-const _signalPos = new THREE.Vector3();
-
-function updateSignals(t) {
-  for (let s = 0; s < SIGNAL_COUNT; s++) {
-    const envelope = signals[s].update(t, _signalPos);
-    signalPositions[s * 3] = _signalPos.x;
-    signalPositions[s * 3 + 1] = _signalPos.y;
-    signalPositions[s * 3 + 2] = _signalPos.z;
-
-    const c = SIGNAL_HOT_COLOR;
-    signalColors[s * 3] = c.r * envelope;
-    signalColors[s * 3 + 1] = c.g * envelope;
-    signalColors[s * 3 + 2] = c.b * envelope;
-  }
-  signalGeometry.attributes.position.needsUpdate = true;
-  signalGeometry.attributes.color.needsUpdate = true;
-}
-
-function syncLinePositions() {
-  const arr = lineGeometry.attributes.position.array;
-  for (let e = 0; e < edges.length; e++) {
-    const [a, b] = edges[e];
-    const o = e * 6;
-    arr[o] = currentPositions[a * 3];
-    arr[o + 1] = currentPositions[a * 3 + 1];
-    arr[o + 2] = currentPositions[a * 3 + 2];
-    arr[o + 3] = currentPositions[b * 3];
-    arr[o + 4] = currentPositions[b * 3 + 1];
-    arr[o + 5] = currentPositions[b * 3 + 2];
-  }
-  lineGeometry.attributes.position.needsUpdate = true;
-}
-syncLinePositions();
-
-/* scale + orient the whole brain to fit the viewport nicely */
-group.scale.setScalar(2.1);
-group.rotation.x = -0.15;
-group.rotation.z = 0.05;
-
-/* ============================================================
-   Interaction — subtle pointer-driven parallax
-   ============================================================ */
-let pointerX = 0, pointerY = 0;
-let targetRotY = 0, targetRotX = -0.15;
-
-window.addEventListener('pointermove', (e) => {
-  pointerX = (e.clientX / window.innerWidth) * 2 - 1;
-  pointerY = (e.clientY / window.innerHeight) * 2 - 1;
-});
-
-/* ============================================================
-   Animation loop
-   ============================================================ */
-const clock = new THREE.Clock();
-let autoRotation = 0;
-
-function animate() {
-  requestAnimationFrame(animate);
-  const dt = clock.getDelta();
-  const t = clock.getElapsedTime();
-
-  if (!REDUCED_MOTION) {
-    autoRotation += dt * BASE_ROTATE_SPEED;
-
-    // per-node jitter — the "thinking / noise" effect
+  /* rotate + perspective-project every node into pixel space */
+  function project() {
+    const cyR = Math.cos(rotY), syR = Math.sin(rotY);
+    const cxR = Math.cos(rotX), sxR = Math.sin(rotX);
+    const czR = Math.cos(0.05), szR = Math.sin(0.05);
+    const f = 1 / Math.tan(FOV / 2);
+    const aspect = surface.width / surface.height;
     for (let i = 0; i < NODE_COUNT; i++) {
-      const phase = nodePhases[i];
-      const jx = Math.sin(t * JITTER_SPEED + phase) * JITTER_AMPLITUDE;
-      const jy = Math.cos(t * JITTER_SPEED * 0.8 + phase * 1.3) * JITTER_AMPLITUDE;
-      const jz = Math.sin(t * JITTER_SPEED * 1.15 + phase * 0.6) * JITTER_AMPLITUDE;
-      currentPositions[i * 3] = basePositions[i * 3] + jx;
-      currentPositions[i * 3 + 1] = basePositions[i * 3 + 1] + jy;
-      currentPositions[i * 3 + 2] = basePositions[i * 3 + 2] + jz;
+      let [x, y, z] = cur[i];
+      x *= scale; y *= scale; z *= scale;
+      // Y rotation
+      let x1 = x * cyR + z * syR;
+      let z1 = -x * syR + z * cyR;
+      // X rotation
+      let y1 = y * cxR - z1 * sxR;
+      let z2 = y * sxR + z1 * cxR;
+      // slight Z roll
+      const x2 = x1 * czR - y1 * szR;
+      const y2 = x1 * szR + y1 * czR;
+      const d = CAMERA_Z - z2;
+      const ndcX = (x2 * f) / (d * aspect);
+      const ndcY = (y2 * f) / d;
+      sx[i] = (ndcX * 0.5 + 0.5) * surface.width;
+      sy[i] = (-ndcY * 0.5 + 0.5) * surface.height;
+      sd[i] = Math.max(0, Math.min(1, (z2 + 2.6) / 5.2));
     }
-    pointsGeometry.attributes.position.needsUpdate = true;
-    syncLinePositions();
-
-    // electric surge activity on the edges
-    triggerRandomSurges(t);
-
-    // traveling signals — must run before the color pass so their
-    // edge/node charges are included in this frame's render
-    updateSignals(t);
-
-    updateEdgeColors(t, dt);
-    updateNodeColors(dt);
-
-    // faint synced breathing on the nodes themselves
-    pointsMaterial.opacity = 0.88 + Math.sin(t * 0.7) * 0.1;
   }
 
-  targetRotY = autoRotation + pointerX * POINTER_INFLUENCE;
-  targetRotX = -0.15 + pointerY * (POINTER_INFLUENCE * 0.4);
+  function draw(t, dt) {
+    surface.clear();
+    project();
 
-  group.rotation.y += (targetRotY - group.rotation.y) * 0.04;
-  group.rotation.x += (targetRotX - group.rotation.x) * 0.04;
+    // synapses
+    for (let e = 0; e < edges.length; e++) {
+      if (edgePulse[e] > 0.001) edgePulse[e] *= Math.exp(-dt * SURGE_DECAY_SPEED);
+      else edgePulse[e] = 0;
+      const [a, b] = edges[e];
+      const near = (sd[a] + sd[b]) / 2;
+      const ambient = 0.5 + 0.5 * Math.sin(t * AMBIENT_SPEED + edgePhase[e]);
+      const intensity = (AMBIENT_BASE + AMBIENT_AMPLITUDE * ambient) * (0.35 + near) + edgePulse[e];
+      let color, ch = null;
+      if (intensity < 0.32) { color = 1; ch = '.'; }
+      else if (intensity < 0.55) { color = 2; ch = near < 0.5 ? '.' : null; }
+      else if (intensity < 1.0) color = 3;
+      else if (intensity < 2.0) color = 4;
+      else color = 5;
+      surface.line(
+        surface.cx(sx[a]), surface.cy(sy[a]),
+        surface.cx(sx[b]), surface.cy(sy[b]),
+        color, sd[a] - 0.01, sd[b] - 0.01, ch
+      );
+    }
 
-  renderer.render(scene, camera);
+    // neurons
+    for (let i = 0; i < NODE_COUNT; i++) {
+      if (nodeGlow[i] > 0.001) nodeGlow[i] *= Math.exp(-dt * SIGNAL_NODE_DECAY_SPEED);
+      else nodeGlow[i] = 0;
+      const g = nodeGlow[i];
+      const n = sd[i];
+      let ch, color;
+      if (g > 1.2) { ch = '*'; color = 6; }
+      else if (g > 0.4) { ch = 'O'; color = 5; }
+      else if (n > 0.72) { ch = 'O'; color = 4; }
+      else if (n > 0.45) { ch = 'o'; color = 4; }
+      else if (n > 0.25) { ch = 'o'; color = 3; }
+      else { ch = '.'; color = 2; }
+      surface.set(surface.cx(sx[i]), surface.cy(sy[i]), ch, color, n + 0.02);
+    }
+
+    // travelling signals
+    for (const s of signals) {
+      const r = REDUCED_MOTION ? null : updateSignal(s, t);
+      if (!r) continue;
+      const [a, b, u] = r;
+      const px = sx[a] + (sx[b] - sx[a]) * u;
+      const py = sy[a] + (sy[b] - sy[a]) * u;
+      surface.set(surface.cx(px), surface.cy(py), '@', 6, 5);
+    }
+
+    surface.render();
+  }
+
+  function resize() {
+    const w = hero.clientWidth;
+    const h = hero.clientHeight;
+    const small = w < 640;
+    surface.setFontSize(small ? 9 : w < 1100 ? 11 : 12);
+    surface.resize(w, h);
+    scale = small ? 1.45 : 2.1;
+    if (REDUCED_MOTION) draw(0, 0);
+  }
+
+  let isVisible = () => true;
+  let last = performance.now();
+  let autoTime = 0;
+
+  function triggerSurges(t) {
+    if (t < nextSurgeAt) return;
+    const n = SURGE_BURST_MIN + Math.floor(Math.random() * (SURGE_BURST_MAX - SURGE_BURST_MIN + 1));
+    for (let i = 0; i < n; i++) edgePulse[Math.floor(Math.random() * edges.length)] = SURGE_PEAK;
+    nextSurgeAt = t + SURGE_MIN_INTERVAL + Math.random() * (SURGE_MAX_INTERVAL - SURGE_MIN_INTERVAL);
+  }
+
+  function frame(now) {
+    requestAnimationFrame(frame);
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    if (!isVisible()) return;
+    autoTime += dt;
+    const t = autoTime;
+
+    if (!REDUCED_MOTION) {
+      autoRot += dt * BASE_ROTATE_SPEED;
+      for (let i = 0; i < NODE_COUNT; i++) {
+        const p = phases[i];
+        cur[i][0] = base[i][0] + Math.sin(t * JITTER_SPEED + p) * JITTER_AMPLITUDE;
+        cur[i][1] = base[i][1] + Math.cos(t * JITTER_SPEED * 0.8 + p * 1.3) * JITTER_AMPLITUDE;
+        cur[i][2] = base[i][2] + Math.sin(t * JITTER_SPEED * 1.15 + p * 0.6) * JITTER_AMPLITUDE;
+      }
+      triggerSurges(t);
+    }
+
+    const targetY = autoRot + pointerX * POINTER_INFLUENCE;
+    const targetX = -0.15 + pointerY * POINTER_INFLUENCE * 0.4;
+    rotY += (targetY - rotY) * 0.04;
+    rotX += (targetX - rotX) * 0.04;
+
+    draw(t, dt);
+  }
+
+  fontsReady().then(() => {
+    resize();
+    window.addEventListener('resize', resize);
+    isVisible = whenVisible(hero, () => {});
+    if (REDUCED_MOTION) {
+      draw(0, 0); // one static frame
+    } else {
+      requestAnimationFrame(frame);
+    }
+  });
 }
-animate();
-
-/* ============================================================
-   Resize
-   ============================================================ */
-window.addEventListener('resize', () => {
-  camera.aspect = window.innerWidth / window.innerHeight;
-  camera.updateProjectionMatrix();
-  renderer.setSize(window.innerWidth, window.innerHeight);
-
-  // scale down slightly on narrow viewports so the brain doesn't
-  // crowd the hero text
-  const scale = window.innerWidth < 640 ? 1.5 : 2.1;
-  group.scale.setScalar(scale);
-});
-
-window.dispatchEvent(new Event('resize'));
